@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 export async function POST(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: 'Bad origin.' }, { status: 403 });
   if (!hasDb()) {
-    console.error('[submit] DATABASE_URL is not configured');
+    console.error('[submit] Blob store is not connected (BLOB_READ_WRITE_TOKEN missing)');
     return NextResponse.json({ error: 'The form is temporarily unavailable. Please try again shortly.' }, { status: 503 });
   }
   let body: Record<string, unknown>;

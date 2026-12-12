@@ -1,25 +1,24 @@
 import 'server-only';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { cookies } from 'next/headers';
+import { storeSecret } from './db';
 import { notifyTo } from './email';
 
 // Admin access is passwordless: an emailed, signed, single-purpose link.
-// Only addresses listed in NOTIFY_EMAIL can sign in. The signing secret is
-// AUTH_SECRET if set, otherwise derived from the database URL (which is
-// already a server-only secret), so no extra secret has to be configured.
+// Only addresses listed in NOTIFY_EMAIL can sign in.
 
 export const ADMIN_COOKIE = 'rdt_admin';
 const LINK_TTL_MS = 30 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-function secret(): string {
-  const s = process.env.AUTH_SECRET || process.env.DATABASE_URL || process.env.POSTGRES_URL;
-  if (!s) throw new Error('No signing secret available');
-  return createHash('sha256').update(`redoubt-admin:${s}`).digest('hex');
+// The signing secret is AUTH_SECRET if set, otherwise a random secret created
+// once and kept in the private Blob store, so nothing has to be configured.
+async function secret(): Promise<string> {
+  return process.env.AUTH_SECRET || storeSecret();
 }
 
-function sign(payload: string): string {
-  return createHmac('sha256', secret()).update(payload).digest('base64url');
+async function sign(payload: string): Promise<string> {
+  return createHmac('sha256', await secret()).update(payload).digest('base64url');
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -28,13 +27,13 @@ function safeEqual(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-function token(purpose: 'link' | 'session', email: string, ttl: number): string {
+async function token(purpose: 'link' | 'session', email: string, ttl: number): Promise<string> {
   const exp = Date.now() + ttl;
   const payload = `${purpose}|${email.toLowerCase()}|${exp}`;
-  return Buffer.from(`${payload}|${sign(payload)}`).toString('base64url');
+  return Buffer.from(`${payload}|${await sign(payload)}`).toString('base64url');
 }
 
-function verify(purpose: 'link' | 'session', tok: string | undefined): string | null {
+async function verify(purpose: 'link' | 'session', tok: string | undefined): Promise<string | null> {
   if (!tok) return null;
   let decoded: string;
   try {
@@ -46,7 +45,7 @@ function verify(purpose: 'link' | 'session', tok: string | undefined): string | 
   if (parts.length !== 4) return null;
   const [p, email, exp, sig] = parts;
   if (p !== purpose) return null;
-  if (!safeEqual(sig, sign(`${p}|${email}|${exp}`))) return null;
+  if (!safeEqual(sig, await sign(`${p}|${email}|${exp}`))) return null;
   if (Number(exp) < Date.now()) return null;
   if (!isAdminEmail(email)) return null;
   return email;
@@ -58,15 +57,15 @@ export function isAdminEmail(email: string): boolean {
     .includes(email.trim().toLowerCase());
 }
 
-export function makeLoginLinkToken(email: string): string {
+export function makeLoginLinkToken(email: string): Promise<string> {
   return token('link', email, LINK_TTL_MS);
 }
 
-export function verifyLoginLinkToken(tok: string | undefined): string | null {
+export function verifyLoginLinkToken(tok: string | undefined): Promise<string | null> {
   return verify('link', tok);
 }
 
-export function makeSessionToken(email: string): string {
+export function makeSessionToken(email: string): Promise<string> {
   return token('session', email, SESSION_TTL_MS);
 }
 

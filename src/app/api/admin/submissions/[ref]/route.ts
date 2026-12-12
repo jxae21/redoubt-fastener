@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { currentAdmin } from '@/lib/auth';
-import { addEvent, getByRef, STATUS_LABEL, type Status, updateSubmission } from '@/lib/db';
+import { getByRef, STATUS_LABEL, type Status, updateSubmission } from '@/lib/db';
 import { sameOrigin } from '@/lib/request';
 import { notifyStatusChange } from '@/lib/submissions';
 
@@ -30,22 +30,22 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ ref: s
   if (status === 'shipped' && !(tracking ?? existing.tracking)) {
     return NextResponse.json({ errors: { tracking: 'Add the tracking number before marking as shipped.' } }, { status: 400 });
   }
-  const updated = await updateSubmission(ref, {
-    status,
-    carrier,
-    tracking,
-    internalNotes: clean(body.internalNotes, 4000),
-  });
+  const statusChanged = Boolean(status && status !== existing.status);
+  const trackingChanged =
+    (carrier !== undefined && carrier !== existing.carrier) || (tracking !== undefined && tracking !== existing.tracking);
+  let updated = await updateSubmission(
+    ref,
+    { status, carrier, tracking, internalNotes: clean(body.internalNotes, 4000) },
+    statusChanged ? { action: status as Status, detail: `by ${admin}` } : undefined,
+  );
   if (!updated) return NextResponse.json({ error: 'Not found.' }, { status: 404 });
+  if (trackingChanged) {
+    updated =
+      (await updateSubmission(ref, {}, { action: 'tracking_updated', detail: `${carrier ?? ''} ${tracking ?? ''}`.trim() })) ??
+      updated;
+  }
 
   let emailed = false;
-  if (status && status !== existing.status) {
-    await addEvent(ref, status, `by ${admin}`);
-    if (body.notify !== false) emailed = await notifyStatusChange(updated, status);
-  }
-  if (carrier !== undefined || tracking !== undefined) {
-    if (carrier !== existing.carrier || tracking !== existing.tracking)
-      await addEvent(ref, 'tracking_updated', `${carrier ?? ''} ${tracking ?? ''}`.trim());
-  }
+  if (statusChanged && body.notify !== false) emailed = await notifyStatusChange(updated, status as Status);
   return NextResponse.json({ ok: true, emailed });
 }

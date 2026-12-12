@@ -1,8 +1,11 @@
 import 'server-only';
-import { neon } from '@neondatabase/serverless';
+import { randomBytes } from 'node:crypto';
+import { BlobNotFoundError, get, list, put } from '@vercel/blob';
 
-// Postgres (Neon) — DATABASE_URL is injected by the Vercel ↔ Neon integration.
-// Tables are created on first use so a fresh database needs no migration step.
+// Storage: a PRIVATE Vercel Blob store connected to the project (Vercel injects
+// BLOB_READ_WRITE_TOKEN / BLOB_STORE_ID). Every request is one JSON document at
+// submissions/<REF>.json holding the record and its history. Private blobs
+// require authentication for every read, so nothing here is publicly reachable.
 
 export type Status =
   | 'received'
@@ -25,8 +28,11 @@ export const STATUS_LABEL: Record<Status, string> = {
   declined: 'Declined',
 };
 
+export const CLOSED: Status[] = ['shipped', 'delivered', 'closed', 'declined'];
+
+export type SubmissionEvent = { at: string; action: string; detail: string | null };
+
 export type Submission = {
-  id: number;
   ref: string;
   kind: string;
   type: string;
@@ -39,75 +45,65 @@ export type Submission = {
   carrier: string | null;
   tracking: string | null;
   internal_notes: string | null;
+  ip_hash: string;
   created_at: string;
   updated_at: string;
+  events: SubmissionEvent[];
 };
 
-export type SubmissionEvent = { at: string; action: string; detail: string | null };
-
-let ready: Promise<void> | null = null;
-
 export function hasDb(): boolean {
-  return Boolean(process.env.DATABASE_URL || process.env.POSTGRES_URL);
+  return Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
 }
 
-export function sql() {
-  const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
-  if (!url) throw new Error('DATABASE_URL is not set');
-  return neon(url);
-}
+const path = (ref: string) => `submissions/${ref}.json`;
 
-async function ensureSchema(): Promise<void> {
-  const q = sql();
-  await q`CREATE TABLE IF NOT EXISTS submissions (
-    id SERIAL PRIMARY KEY,
-    ref TEXT UNIQUE NOT NULL,
-    kind TEXT NOT NULL,
-    type TEXT NOT NULL,
-    email TEXT NOT NULL,
-    name TEXT,
-    org TEXT,
-    data JSONB NOT NULL,
-    status TEXT NOT NULL DEFAULT 'received',
-    ship_by TIMESTAMPTZ,
-    carrier TEXT,
-    tracking TEXT,
-    internal_notes TEXT,
-    ip_hash TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`;
-  await q`CREATE INDEX IF NOT EXISTS submissions_created_idx ON submissions (created_at DESC)`;
-  await q`CREATE INDEX IF NOT EXISTS submissions_iphash_idx ON submissions (ip_hash, created_at)`;
-  await q`CREATE TABLE IF NOT EXISTS submission_events (
-    id SERIAL PRIMARY KEY,
-    ref TEXT NOT NULL,
-    at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    action TEXT NOT NULL,
-    detail TEXT
-  )`;
-  await q`CREATE INDEX IF NOT EXISTS submission_events_ref_idx ON submission_events (ref, at)`;
-}
-
-export async function db() {
-  if (!ready) ready = ensureSchema().catch((e) => {
-    ready = null;
+async function readJson<T>(pathname: string): Promise<T | null> {
+  try {
+    const r = await get(pathname, { access: 'private', useCache: false });
+    if (!r || r.statusCode !== 200) return null;
+    return JSON.parse(await new Response(r.stream).text()) as T;
+  } catch (e) {
+    if (e instanceof BlobNotFoundError) return null;
     throw e;
+  }
+}
+
+async function writeJson(pathname: string, value: unknown, overwrite: boolean): Promise<void> {
+  await put(pathname, JSON.stringify(value), {
+    access: 'private',
+    contentType: 'application/json',
+    addRandomSuffix: false,
+    allowOverwrite: overwrite,
+    cacheControlMaxAge: 60,
   });
-  await ready;
-  return sql();
 }
 
-export async function addEvent(ref: string, action: string, detail?: string | null): Promise<void> {
-  const q = await db();
-  await q`INSERT INTO submission_events (ref, action, detail) VALUES (${ref}, ${action}, ${detail ?? null})`;
+/** A stable random signing secret kept in the store itself (created once). */
+let secretCache: string | null = null;
+export async function storeSecret(): Promise<string> {
+  if (secretCache) return secretCache;
+  const existing = await readJson<{ secret: string }>('config/auth-secret.json');
+  if (existing?.secret) return (secretCache = existing.secret);
+  const secret = randomBytes(32).toString('hex');
+  try {
+    await writeJson('config/auth-secret.json', { secret }, false);
+    secretCache = secret;
+  } catch {
+    // Another request created it first — use theirs.
+    const again = await readJson<{ secret: string }>('config/auth-secret.json');
+    if (!again?.secret) throw new Error('Could not establish signing secret');
+    secretCache = again.secret;
+  }
+  return secretCache;
 }
 
-export async function recentCountForIp(ipHash: string, minutes: number): Promise<number> {
-  const q = await db();
-  const rows = (await q`SELECT count(*)::int AS n FROM submissions
-    WHERE ip_hash = ${ipHash} AND created_at > now() - make_interval(mins => ${minutes})`) as { n: number }[];
-  return rows[0]?.n ?? 0;
+export async function getByRef(ref: string): Promise<Submission | null> {
+  if (!/^[A-Z]{3}-[A-Z0-9]{6}$/.test(ref)) return null;
+  return readJson<Submission>(path(ref));
+}
+
+export async function getEvents(ref: string): Promise<SubmissionEvent[]> {
+  return (await getByRef(ref))?.events ?? [];
 }
 
 export async function insertSubmission(s: {
@@ -121,57 +117,84 @@ export async function insertSubmission(s: {
   shipBy: Date | null;
   ipHash: string;
 }): Promise<void> {
-  const q = await db();
-  await q`INSERT INTO submissions (ref, kind, type, email, name, org, data, ship_by, ip_hash)
-    VALUES (${s.ref}, ${s.kind}, ${s.type}, ${s.email}, ${s.name}, ${s.org}, ${JSON.stringify(s.data)}::jsonb,
-            ${s.shipBy ? s.shipBy.toISOString() : null}, ${s.ipHash})`;
-  await addEvent(s.ref, 'received', null);
+  const now = new Date().toISOString();
+  const rec: Submission = {
+    ref: s.ref,
+    kind: s.kind,
+    type: s.type,
+    email: s.email,
+    name: s.name,
+    org: s.org,
+    data: s.data,
+    status: 'received',
+    ship_by: s.shipBy ? s.shipBy.toISOString() : null,
+    carrier: null,
+    tracking: null,
+    internal_notes: null,
+    ip_hash: s.ipHash,
+    created_at: now,
+    updated_at: now,
+    events: [{ at: now, action: 'received', detail: null }],
+  };
+  await writeJson(path(s.ref), rec, false);
+  // Tiny marker used only for rate limiting by network.
+  await put(`rate/${s.ipHash}/${Date.now()}`, '1', { access: 'private', addRandomSuffix: true });
 }
 
-export async function getByRef(ref: string): Promise<Submission | null> {
-  const q = await db();
-  const rows = (await q`SELECT * FROM submissions WHERE ref = ${ref}`) as Submission[];
-  return rows[0] ?? null;
-}
-
-export async function getEvents(ref: string): Promise<SubmissionEvent[]> {
-  const q = await db();
-  return (await q`SELECT at, action, detail FROM submission_events WHERE ref = ${ref} ORDER BY at ASC`) as SubmissionEvent[];
+export async function recentCountForIp(ipHash: string, minutes: number): Promise<number> {
+  const cutoff = Date.now() - minutes * 60_000;
+  const { blobs } = await list({ prefix: `rate/${ipHash}/`, limit: 100 });
+  return blobs.filter((b) => new Date(b.uploadedAt).getTime() > cutoff).length;
 }
 
 export async function listSubmissions(filter: { type?: string; open?: boolean }): Promise<Submission[]> {
-  const q = await db();
+  const paths: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const r = await list({ prefix: 'submissions/', limit: 1000, cursor });
+    paths.push(...r.blobs.map((b) => b.pathname));
+    cursor = r.hasMore ? r.cursor : undefined;
+  } while (cursor && paths.length < 2000);
+
+  const all: Submission[] = [];
+  for (let i = 0; i < paths.length; i += 25) {
+    const batch = await Promise.all(paths.slice(i, i + 25).map((p) => readJson<Submission>(p)));
+    for (const s of batch) if (s) all.push(s);
+  }
   const type = filter.type && filter.type !== 'all' ? filter.type : null;
-  const open = filter.open ?? false;
-  return (await q`SELECT * FROM submissions
-    WHERE (${type}::text IS NULL OR type = ${type})
-      AND (${open} = false OR status NOT IN ('shipped','delivered','closed','declined'))
-    ORDER BY
-      CASE WHEN type = 'sample' AND status NOT IN ('shipped','delivered','closed','declined') THEN 0 ELSE 1 END,
-      ship_by ASC NULLS LAST,
-      created_at DESC
-    LIMIT 500`) as Submission[];
+  const rows = all.filter((s) => (!type || s.type === type) && (!filter.open || !CLOSED.includes(s.status)));
+  const openSample = (s: Submission) => (s.type === 'sample' && !CLOSED.includes(s.status) ? 0 : 1);
+  return rows
+    .sort(
+      (a, b) =>
+        openSample(a) - openSample(b) ||
+        (a.ship_by ?? '9').localeCompare(b.ship_by ?? '9') ||
+        b.created_at.localeCompare(a.created_at),
+    )
+    .slice(0, 500);
 }
 
 export async function updateSubmission(
   ref: string,
   patch: { status?: Status; carrier?: string | null; tracking?: string | null; internalNotes?: string | null },
+  event?: { action: string; detail: string | null },
 ): Promise<Submission | null> {
-  const q = await db();
-  const rows = (await q`UPDATE submissions SET
-      status = COALESCE(${patch.status ?? null}, status),
-      carrier = CASE WHEN ${patch.carrier !== undefined} THEN ${patch.carrier ?? null} ELSE carrier END,
-      tracking = CASE WHEN ${patch.tracking !== undefined} THEN ${patch.tracking ?? null} ELSE tracking END,
-      internal_notes = CASE WHEN ${patch.internalNotes !== undefined} THEN ${patch.internalNotes ?? null} ELSE internal_notes END,
-      updated_at = now()
-    WHERE ref = ${ref} RETURNING *`) as Submission[];
-  return rows[0] ?? null;
+  const s = await getByRef(ref);
+  if (!s) return null;
+  const now = new Date().toISOString();
+  if (patch.status) s.status = patch.status;
+  if (patch.carrier !== undefined) s.carrier = patch.carrier;
+  if (patch.tracking !== undefined) s.tracking = patch.tracking;
+  if (patch.internalNotes !== undefined) s.internal_notes = patch.internalNotes;
+  s.updated_at = now;
+  if (event) s.events.push({ at: now, ...event });
+  await writeJson(path(ref), s, true);
+  return s;
 }
 
 export async function overdueSamples(): Promise<Submission[]> {
-  const q = await db();
-  return (await q`SELECT * FROM submissions WHERE type = 'sample'
-    AND status NOT IN ('shipped','delivered','closed','declined')
-    AND ship_by < now() + interval '1 day'
-    ORDER BY ship_by ASC`) as Submission[];
+  const soon = Date.now() + 86_400_000;
+  return (await listSubmissions({ type: 'sample', open: true })).filter(
+    (s) => s.ship_by && new Date(s.ship_by).getTime() < soon,
+  );
 }

@@ -11,7 +11,7 @@ export async function POST(req: Request) {
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   // Same response whether or not the address is an admin, so the list can't be probed.
   if (email && isAdminEmail(email)) {
-    const link = `${SITE_URL}/admin/verify?token=${encodeURIComponent(makeLoginLinkToken(email))}`;
+    const link = `${SITE_URL}/admin/verify?token=${encodeURIComponent(await makeLoginLinkToken(email))}`;
     await sendEmail({
       to: email,
       subject: 'Your Redoubt admin sign-in link',
